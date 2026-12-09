@@ -18,6 +18,16 @@
 //   DASHBOARD_PASSWORD        mật khẩu bạn tự đặt để vào dashboard
 //   UPSTASH_REDIS_REST_URL    lấy từ trang quản trị Upstash (miễn phí)
 //   UPSTASH_REDIS_REST_TOKEN  lấy từ trang quản trị Upstash (miễn phí)
+//   CAC_FRONTEND_KHAC         TÙY CHỌN — các trang web khác được phép
+//                             dùng chung máy chủ này, cách nhau bằng dấu
+//                             phẩy. Không đặt thì chỉ FRONTEND_URL dùng được.
+//
+// NHIỀU TRANG WEB DÙNG CHUNG 1 MÁY CHỦ: web cũ gọi /dang-nhap như trước,
+// không cần sửa gì, vẫn nhận kết quả theo đúng format cũ. Web mới gọi
+// /dang-nhap?frontend=https://dia-chi-cua-no (địa chỉ đó phải nằm trong
+// CAC_FRONTEND_KHAC ở trên, máy chủ KHÔNG tin địa chỉ do trình duyệt tự
+// gửi lên nếu nó chưa có trong danh sách). REDIRECT_URI đăng ký trên
+// Google Cloud Console KHÔNG cần đổi gì khi thêm frontend mới.
 //
 // CẢNH BÁO: đây là bản DEMO HỌC TẬP cho một người tự dùng.
 // =====================================================================
@@ -35,6 +45,7 @@ const {
   GOOGLE_CLIENT_SECRET,
   REDIRECT_URI,
   FRONTEND_URL,
+  CAC_FRONTEND_KHAC, // tùy chọn: các trang web khác được phép, cách nhau bằng dấu phẩy
   SESSION_SECRET,
   DASHBOARD_PASSWORD,
   UPSTASH_REDIS_REST_URL,
@@ -45,9 +56,14 @@ const {
 const SO_EMAIL_HIEN_THI = 20;
 const KHO_KEY = "may_chu_gmail_kho"; // một key duy nhất trên Redis, đủ cho demo 1 người dùng
 
-.
+// CHỈ đọc + chuyển vào Thùng rác. Không có quyền gửi (gmail.send) và
+// không dùng quyền toàn bộ hộp thư (mail.google.com) để xóa vĩnh viễn.
 const QUYEN = [
   "openid",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.modify",
 ].join(" ");
 
 // ---------------------------------------------------------------------
@@ -92,6 +108,41 @@ function datCookie(res, ten, giaTri) {
 }
 function xoaCookie(res, ten) {
   res.append("Set-Cookie", `${ten}=; HttpOnly; Secure; Path=/; Max-Age=0`);
+}
+
+// ---------------------------------------------------------------------
+// NHIỀU TRANG WEB (frontend) DÙNG CHUNG MỘT MÁY CHỦ NÀY.
+//
+// FRONTEND_URL vẫn là trang mặc định/cũ — KHÔNG đổi gì, web cũ gọi
+// GET /dang-nhap như trước là xong, vẫn được đưa về đúng format cũ:
+//   ?ket_qua=thanh_cong&ten=...&email=...
+//   ?ket_qua=loi&ly_do=...
+//
+// Muốn thêm trang khác: ghi địa chỉ của nó vào biến môi trường
+// CAC_FRONTEND_KHAC (cách nhau bằng dấu phẩy), ví dụ:
+//   CAC_FRONTEND_KHAC=https://trang-web-thu-2.netlify.app,https://trang-khac.com
+// Trang mới gọi: GET /dang-nhap?frontend=https://trang-web-thu-2.netlify.app
+//
+// Máy chủ KHÔNG tin bất kỳ "frontend" nào gửi lên nếu nó chưa nằm sẵn
+// trong danh sách trên — chỉ origin (protocol+host) được so khớp, không
+// quan tâm path/query khách gửi kèm. Nếu không khớp, máy chủ âm thầm
+// dùng lại FRONTEND_URL mặc định (không báo lỗi, không redirect bừa).
+// ---------------------------------------------------------------------
+function chuanHoaOrigin(diaChi) {
+  try {
+    return new URL(diaChi).origin; // chỉ giữ protocol+host(:port), bỏ path/query
+  } catch {
+    return null;
+  }
+}
+function layDanhSachFrontendChoPhep() {
+  const ds = [chuanHoaOrigin(FRONTEND_URL)];
+  (CAC_FRONTEND_KHAC || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .forEach((s) => ds.push(chuanHoaOrigin(s)));
+  return ds.filter(Boolean);
 }
 
 // ---------------------------------------------------------------------
@@ -142,7 +193,7 @@ function kiemTraCauHinh(res) {
 // Mật khẩu dashboard — tách biệt hoàn toàn với việc đăng nhập Google.
 // /dang-nhap và /oauth2callback KHÔNG cần mật khẩu này, để bạn có thể
 // hoàn tất đăng nhập Google từ bất kỳ thiết bị nào. Mật khẩu chỉ chặn
-// / THAO TÁC trên dashboard (đọc, xóa, quản lý tài khoản).
+// việc XEM / THAO TÁC trên dashboard (đọc, xóa, quản lý tài khoản).
 // =====================================================================
 function daXacThucDashboard(req) {
   const cookie = docCookie(req, "dash_ok");
@@ -198,9 +249,40 @@ function yeuCauMatKhau(req, res, next) {
 // =====================================================================
 // /dang-nhap — đưa khách sang Google. KHÔNG yêu cầu mật khẩu dashboard,
 // để bạn đăng nhập Google được từ điện thoại hay bất kỳ trình duyệt nào.
+//
+// ?frontend=... (tùy chọn): trang web nào muốn nhận lại kết quả đăng
+// nhập. CHỈ được chấp nhận nếu nó đã có sẵn trong danh sách cho phép
+// (FRONTEND_URL + CAC_FRONTEND_KHAC) — không có/không khớp thì dùng
+// FRONTEND_URL mặc định, giữ đúng hành vi cũ cho web cũ.
+//
+// "state" được tạo ở đây: một chuỗi ngẫu nhiên + tên frontend đã chọn,
+// MÃ HÓA lại rồi (1) gửi cho Google, (2) lưu thêm 1 bản vào cookie
+// ngắn hạn. Khi Google gọi về /oauth2callback, hai bản này phải khớp
+// nhau mới được tin — đây chính là cách chống CSRF (ai đó không thể
+// tự dựng một request /oauth2callback giả, vì không có cookie thật
+// của trình duyệt bạn đang dùng để đăng nhập).
+//
+// Lưu ý: route này tên là "/dang-nhap". Nếu trang web mới của bạn gọi
+// "/auth/google" (tên hay gặp trong các mẫu code tiếng Anh) mà chưa đổi
+// sang "/dang-nhap", bạn sẽ thấy lỗi "Cannot GET /auth/google" — vì máy
+// chủ này chưa từng có route đó. Bên dưới có thêm 1 route thay thế
+// "/auth/google" trỏ thẳng vào đúng luồng xử lý của "/dang-nhap" (không
+// phải 2 luồng khác nhau), để bạn không phải sửa code web mới nếu nó
+// đã trót gọi tên đó.
 // =====================================================================
-app.get("/dang-nhap", (req, res) => {
+function xuLyDangNhap(req, res) {
   if (!kiemTraCauHinh(res)) return;
+
+  const dsChoPhep = layDanhSachFrontendChoPhep();
+  const ycFrontend = chuanHoaOrigin(req.query.frontend || "");
+  const frontend = ycFrontend && dsChoPhep.includes(ycFrontend) ? ycFrontend : chuanHoaOrigin(FRONTEND_URL);
+
+  const state = maHoa(JSON.stringify({ frontend, nonce: crypto.randomBytes(16).toString("base64url") }));
+  // Cookie "state" chỉ sống 10 phút — đủ thời gian đăng nhập Google, dùng xong là xóa.
+  res.append(
+    "Set-Cookie",
+    `oauth_state=${encodeURIComponent(state)}; HttpOnly; Secure; Path=/; Max-Age=600; SameSite=Lax`
+  );
 
   const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   url.searchParams.set("client_id", GOOGLE_CLIENT_ID);
@@ -209,24 +291,68 @@ app.get("/dang-nhap", (req, res) => {
   url.searchParams.set("scope", QUYEN);
   url.searchParams.set("access_type", "offline");
   url.searchParams.set("prompt", "consent select_account");
+  url.searchParams.set("state", state);
 
   res.redirect(url.toString());
-});
+}
+
+app.get("/dang-nhap", xuLyDangNhap);
+app.get("/auth/google", xuLyDangNhap); // bí danh, xử lý y hệt "/dang-nhap"
 
 // =====================================================================
-// /oauth2callback — Google gọi về đây kèm ?code=...
+// /oauth2callback — Google gọi về đây kèm ?code=...&state=...
+//
+// REDIRECT_URI (địa chỉ callback đăng ký trên Google Cloud Console) là
+// CỐ ĐỊNH, chỉ trỏ về CHÍNH route này — nó không liên quan gì đến việc
+// có bao nhiêu trang frontend đang dùng chung máy chủ. Vì vậy KHÔNG cần
+// (và không nên) đổi gì trên Google Cloud Console khi thêm frontend mới.
+// "Trang web nào sẽ nhận lại kết quả" là việc máy chủ tự xử lý nội bộ
+// bằng "state" ở dưới đây, không phải việc của Google.
 // =====================================================================
 app.get("/oauth2callback", async (req, res) => {
   if (!kiemTraCauHinh(res)) return;
 
+  // --- Xác định trang web cần quay về + chống giả mạo (CSRF) bằng "state" ---
+  // state do chính máy chủ tạo ra ở bước /dang-nhap, lưu 1 bản trong cookie
+  // ngắn hạn (oauth_state) và 1 bản gửi cho Google. Google trả state đó về
+  // nguyên vẹn qua query string. Hai bản PHẢI khớp nhau; nếu không, đây có
+  // thể là ai đó tự bịa request gọi vào /oauth2callback (không đi qua
+  // /dang-nhap thật của bạn) nên máy chủ không tin whatever "frontend" họ
+  // muốn mình trỏ tới.
+  const stateCookie = docCookie(req, "oauth_state");
+  xoaCookie(res, "oauth_state"); // dùng 1 lần là xóa, không cho tái sử dụng
+
+  const stateHopLe = !!(stateCookie && req.query.state && stateCookie === req.query.state);
+
+  let frontend = chuanHoaOrigin(FRONTEND_URL); // mặc định an toàn khi có nghi vấn
+  if (stateHopLe) {
+    try {
+      const thongTin = JSON.parse(giaiMa(req.query.state));
+      const dsChoPhep = layDanhSachFrontendChoPhep();
+      // Kiểm tra lại LẦN NỮA với danh sách cho phép hiện tại của máy chủ —
+      // phòng trường hợp bạn vừa gỡ một frontend ra khỏi CAC_FRONTEND_KHAC
+      // trong lúc link đăng nhập cũ vẫn đang được dùng dở.
+      if (thongTin && thongTin.frontend && dsChoPhep.includes(thongTin.frontend)) {
+        frontend = thongTin.frontend;
+      }
+    } catch {
+      // state hỏng hoặc không giải mã được -> bỏ qua, giữ frontend mặc định
+    }
+  }
+
   const { code, error } = req.query;
   if (error) {
     return res.redirect(
-      `${FRONTEND_URL}/?ket_qua=loi&ly_do=${encodeURIComponent("Khách từ chối hoặc có lỗi: " + error)}`
+      `${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent("Khách từ chối hoặc có lỗi: " + error)}`
     );
   }
   if (!code) {
-    return res.redirect(`${FRONTEND_URL}/?ket_qua=loi&ly_do=${encodeURIComponent("Thiếu mã code")}`);
+    return res.redirect(`${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent("Thiếu mã code")}`);
+  }
+  if (!stateHopLe) {
+    return res.redirect(
+      `${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent("State không khớp, có thể là yêu cầu không hợp lệ — hãy đăng nhập lại")}`
+    );
   }
 
   try {
@@ -261,10 +387,10 @@ app.get("/oauth2callback", async (req, res) => {
     await ghiKhoChung(kho);
 
     res.redirect(
-      `${FRONTEND_URL}/?ket_qua=thanh_cong&ten=${encodeURIComponent(u.name)}&email=${encodeURIComponent(u.email)}`
+      `${frontend}/?ket_qua=thanh_cong&ten=${encodeURIComponent(u.name)}&email=${encodeURIComponent(u.email)}`
     );
   } catch (e) {
-    res.redirect(`${FRONTEND_URL}/?ket_qua=loi&ly_do=${encodeURIComponent(e.message)}`);
+    res.redirect(`${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent(e.message)}`);
   }
 });
 
