@@ -1,0 +1,17 @@
+{
+  "name": "may-chu-gmail-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "May chu rieng: nhan ma OAuth, doi lay refresh token, doc Gmail va chuyen email vao Thung rac, luu tru qua Upstash Redis",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "dotenv": "^16.4.5"
+  }
+}
