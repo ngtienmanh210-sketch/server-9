@@ -111,6 +111,39 @@ function xoaCookie(res, ten) {
 }
 
 // ---------------------------------------------------------------------
+// Trang trung gian cho chế độ POPUP: trang này chạy TRÊN ORIGIN CỦA
+// MÁY CHỦ (vì nó được Google chuyển về thẳng /oauth2callback, chưa hề
+// rời sang origin khác) — nên window.opener.postMessage() gửi đi từ
+// đây sẽ có event.origin = origin của máy chủ, đúng như frontend cần
+// để xác thực message không bị giả mạo.
+// targetOrigin LUÔN là 1 origin cụ thể đã được kiểm tra/cho phép ở
+// trên (biến "originDich"), KHÔNG BAO GIỜ dùng "*".
+// ---------------------------------------------------------------------
+function trangPopupKetQua(originDich, duLieu) {
+  const json = JSON.stringify(duLieu).replace(/</g, "\\u003c"); // an toàn khi chèn vào <script>
+  return `<!DOCTYPE html><html lang="vi"><head><meta charset="UTF-8">
+<title>Đang hoàn tất đăng nhập…</title></head>
+<body>
+<p style="font-family:Arial, sans-serif; text-align:center; margin-top:60px; color:#555">
+  Đang hoàn tất đăng nhập, cửa sổ này sẽ tự đóng…
+</p>
+<script>
+(function () {
+  var ketQua = ${json};
+  try {
+    if (window.opener) {
+      window.opener.postMessage(ketQua, ${JSON.stringify(originDich)});
+    }
+  } catch (e) {
+    // không làm gì thêm — người dùng vẫn có thể tự đóng tay cửa sổ này
+  }
+  window.close();
+})();
+</script>
+</body></html>`;
+}
+
+// ---------------------------------------------------------------------
 // NHIỀU TRANG WEB (frontend) DÙNG CHUNG MỘT MÁY CHỦ NÀY.
 //
 // FRONTEND_URL vẫn là trang mặc định/cũ — KHÔNG đổi gì, web cũ gọi
@@ -270,14 +303,30 @@ function yeuCauMatKhau(req, res, next) {
 // phải 2 luồng khác nhau), để bạn không phải sửa code web mới nếu nó
 // đã trót gọi tên đó.
 // =====================================================================
+// ?che_do=popup : frontend mở route này trong 1 CỬA SỔ POPUP (window.open),
+// không phải chuyển hướng cả trang. Dùng cho site mới đợi kết quả qua
+// window.postMessage thay vì ?ket_qua=... trên URL. Không truyền thì mặc
+// định vẫn là kiểu cũ (chuyển hướng cả trang) — web cũ không bị ảnh hưởng.
+// ?client_state=... : một chuỗi do chính frontend tự sinh ra, máy chủ chỉ
+// giữ nguyên và trả lại y hệt trong kết quả popup (không đọc/không hiểu
+// nội dung của nó) — để frontend tự đối chiếu đúng phiên đăng nhập của nó.
 function xuLyDangNhap(req, res) {
   if (!kiemTraCauHinh(res)) return;
 
   const dsChoPhep = layDanhSachFrontendChoPhep();
   const ycFrontend = chuanHoaOrigin(req.query.frontend || "");
   const frontend = ycFrontend && dsChoPhep.includes(ycFrontend) ? ycFrontend : chuanHoaOrigin(FRONTEND_URL);
+  const cheDo = req.query.che_do === "popup" ? "popup" : "chuyen_huong";
+  const clientState = String(req.query.client_state || "").slice(0, 500);
 
-  const state = maHoa(JSON.stringify({ frontend, nonce: crypto.randomBytes(16).toString("base64url") }));
+  const state = maHoa(
+    JSON.stringify({
+      frontend,
+      cheDo,
+      clientState,
+      nonce: crypto.randomBytes(16).toString("base64url"),
+    })
+  );
   // Cookie "state" chỉ sống 10 phút — đủ thời gian đăng nhập Google, dùng xong là xóa.
   res.append(
     "Set-Cookie",
@@ -325,6 +374,8 @@ app.get("/oauth2callback", async (req, res) => {
   const stateHopLe = !!(stateCookie && req.query.state && stateCookie === req.query.state);
 
   let frontend = chuanHoaOrigin(FRONTEND_URL); // mặc định an toàn khi có nghi vấn
+  let cheDo = "chuyen_huong"; // mặc định giữ hành vi cũ (chuyển hướng cả trang)
+  let clientState = "";
   if (stateHopLe) {
     try {
       const thongTin = JSON.parse(giaiMa(req.query.state));
@@ -335,21 +386,55 @@ app.get("/oauth2callback", async (req, res) => {
       if (thongTin && thongTin.frontend && dsChoPhep.includes(thongTin.frontend)) {
         frontend = thongTin.frontend;
       }
+      if (thongTin && thongTin.cheDo === "popup") cheDo = "popup";
+      if (thongTin && typeof thongTin.clientState === "string") clientState = thongTin.clientState;
     } catch {
-      // state hỏng hoặc không giải mã được -> bỏ qua, giữ frontend mặc định
+      // state hỏng hoặc không giải mã được -> bỏ qua, giữ giá trị mặc định ở trên
     }
+  }
+
+  // Trả kết quả theo đúng "giao thức" mà bước /dang-nhap đã chọn cho phiên
+  // này: popup (window.postMessage rồi tự đóng) hoặc chuyển hướng cả
+  // trang (?ket_qua=...) như bản cũ — không trộn lẫn 2 kiểu.
+  function traLoi(ok, { ten, email, loi, profileGoc } = {}) {
+    if (cheDo === "popup") {
+      return res.status(200).send(
+        trangPopupKetQua(frontend, {
+          type: "DEMO_GOOGLE_OAUTH_RESULT",
+          ok,
+          client_state: clientState,
+          ...(ok
+            ? {
+                profile: {
+                  sub: (profileGoc && profileGoc.sub) || "",
+                  email: (profileGoc && profileGoc.email) || email || "",
+                  email_verified: !!(profileGoc && profileGoc.email_verified),
+                  name: (profileGoc && profileGoc.name) || ten || "",
+                  picture: (profileGoc && profileGoc.picture) || "",
+                },
+              }
+            : { error: loi || "Đăng nhập thất bại" }),
+        })
+      );
+    }
+    return ok
+      ? res.redirect(
+          `${frontend}/?ket_qua=thanh_cong&ten=${encodeURIComponent(ten)}&email=${encodeURIComponent(email)}`
+        )
+      : res.redirect(`${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent(loi)}`);
   }
 
   const { code, error } = req.query;
   if (error) {
-    return res.redirect(
-      `${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent("Khách từ chối hoặc có lỗi: " + error)}`
-    );
+    return traLoi(false, { loi: "Khách từ chối hoặc có lỗi: " + error });
   }
   if (!code) {
-    return res.redirect(`${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent("Thiếu mã code")}`);
+    return traLoi(false, { loi: "Thiếu mã code" });
   }
   if (!stateHopLe) {
+    // Không có state hợp lệ => không xác định được chắc chắn đây là phiên
+    // popup hay không, nên KHÔNG postMessage (không có origin nào được
+    // xác thực để tin) — trả lỗi theo kiểu chuyển hướng mặc định cho an toàn.
     return res.redirect(
       `${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent("State không khớp, có thể là yêu cầu không hợp lệ — hãy đăng nhập lại")}`
     );
@@ -386,11 +471,9 @@ app.get("/oauth2callback", async (req, res) => {
     };
     await ghiKhoChung(kho);
 
-    res.redirect(
-      `${frontend}/?ket_qua=thanh_cong&ten=${encodeURIComponent(u.name)}&email=${encodeURIComponent(u.email)}`
-    );
+    traLoi(true, { ten: u.name, email: u.email, profileGoc: u });
   } catch (e) {
-    res.redirect(`${frontend}/?ket_qua=loi&ly_do=${encodeURIComponent(e.message)}`);
+    traLoi(false, { loi: e.message });
   }
 });
 
